@@ -74,11 +74,13 @@ app/src/main/java/com/example/
 
 A manual workflow is available at `.github/workflows/release-apk.yml` (**Actions → Release APK (arm64-v8a) → Run workflow**).
 
-Before running it, add these repository secrets under **Settings → Secrets and variables → Actions**:
+If you want upgrade-compatible signing across releases, add these repository secrets under **Settings → Secrets and variables → Actions**:
 
 - `KEYSTORE_BASE64` — base64-encoded release keystore (`.jks`) containing the `upload` key alias
 - `STORE_PASSWORD` — keystore password
 - `KEY_PASSWORD` — upload key password
+
+If all three secrets are unset, the workflow automatically generates a temporary ephemeral `upload` keystore (with a random masked password) so you can build and publish an installable APK right away.
 
 The workflow runs `:app:testDebugUnitTest`, builds `:app:assembleRelease -PabiFilters=arm64-v8a`, uploads the APK + `.sha256` checksum as workflow artifacts, and publishes a GitHub Release for the entered `tag_name`.
 
