@@ -1,5 +1,6 @@
 package com.example.vpn
 
+import com.example.engine.TunnelRoutingMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,6 +22,8 @@ data class VpnRuntimeStatus(
     val dnsQueriesInspected: Long = 0L,
     val dnsQueriesBlocked: Long = 0L,
     val cachedDomains: Int = 0,
+    val routingMode: TunnelRoutingMode? = null,
+    val routingSummary: String? = null,
     val lastError: String? = null,
 )
 
@@ -34,11 +37,20 @@ object VpnStateHolder {
         _status.value = VpnRuntimeStatus(state = TunnelState.STARTING)
     }
 
-    fun setRunning(nowMs: Long = System.currentTimeMillis()) {
-        _status.value = VpnRuntimeStatus(
-            state = TunnelState.RUNNING,
-            startedAtMs = nowMs,
-        )
+    fun setRunning(
+        routingMode: TunnelRoutingMode,
+        routingSummary: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        _status.update { current ->
+            current.copy(
+                state = TunnelState.RUNNING,
+                startedAtMs = current.startedAtMs ?: nowMs,
+                routingMode = routingMode,
+                routingSummary = routingSummary,
+                lastError = null,
+            )
+        }
     }
 
     fun setStopped() {

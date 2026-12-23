@@ -23,11 +23,15 @@ import com.example.engine.IpCidrMatcher
 import com.example.engine.PacketContext
 import com.example.engine.ParsedIpPacket
 import com.example.engine.RuleAction
+import com.example.engine.TunnelRoutingMode
+import com.example.engine.TunnelRoutingPlanner
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.FileInputStream
@@ -41,33 +45,29 @@ import java.nio.ByteBuffer
 /**
  * Rootless local firewall built on Android's [VpnService] API.
  *
- * How it works:
- * 1. Creates a local TUN interface (`10.88.0.1/32` and optional `fd88::1/128`) routing default traffic
- *    into this process. Our own package is excluded via `addDisallowedApplication(packageName)` so
- *    forwarding sockets never recurse into the tunnel.
- * 2. Reads raw IPv4/IPv6 packets from the TUN file descriptor.
- * 3. Resolves owning app UID/package on API 29+ via [UidResolver] (`getConnectionOwnerUid`).
- * 4. Inspects DNS queries (UDP/53) to enforce domain rules immediately by returning a synthesized
- *    DNS `REFUSED` packet, and parses A/AAAA answers from allowed DNS replies into
- *    [com.example.engine.DnsDomainCache] so later IP packets inherit domain context.
- * 5. Evaluates every packet against [com.example.engine.RuleEngine] (hot-reloaded from Room).
- * 6. Logs every decision asynchronously through [com.example.data.logging.ConnectionLogger].
- * 7. Forwards allowed DNS and IPv4 UDP datagrams through `protect()`ed sockets.
+ * Uses Android's kernel-level per-app VPN routing via [TunnelRoutingPlanner] so **allowed apps
+ * (for example YouTube in Block-by-Default allowlist mode) bypass the TUN and keep full native
+ * TCP, HTTPS, QUIC/HTTP3, and IPv6 connectivity**, instead of being blackholed by a missing
+ * userspace TCP stack:
  *
- * Explicit rootless limitations (also surfaced inside the app's Architecture & Limits sheet):
- * - Cannot inspect traffic from apps that bypass the VPN (e.g. disallowed apps or other profiles)
- *   or Encrypted DNS (DoH/DoT) payloads.
- * - Full arbitrary userspace TCP forwarding (re-assembling TCP streams, window scaling, TLS) is
- *   beyond a pure-Kotlin TUN loop without a native lwIP/`tun2socks` engine; TCP packets are
- *   accurately evaluated, logged, and dropped when blocked (allowed TCP logging notes that
- *   a full native TCP relay is required to carry arbitrary bidirectional TCP streams inside a TUN).
- * - Only one active `VpnService` can run on Android at a time.
+ * 1. **Block-by-default (`BLOCK_DEFAULT_ALLOWLIST`)**: Routes `0.0.0.0/0` (and optional `::/0`)
+ *    into the local sinkhole TUN, and calls `addDisallowedApplication()` for our own app plus
+ *    every explicitly allowed app. Blocked apps fail immediately (DNS `REFUSED` + TCP `RST+ACK`)
+ *    and are logged as `BLOCK`.
+ * 2. **Allow-by-default with blocked apps (`ALLOW_DEFAULT_BLOCKLIST`)**: Calls
+ *    `addAllowedApplication()` for ONLY the blocked apps so they are sinkholed and logged while
+ *    every allowed app stays on the real kernel network stack.
+ * 3. **Allow-by-default with no blocked apps (`ALLOW_DEFAULT_SPLIT_DNS`)**: Routes ONLY the
+ *    virtual DNS server (`10.88.0.2/32`) into the TUN so domain rules block with `REFUSED` and
+ *    DNS queries are logged while all TCP/QUIC traffic flows natively.
  */
 class FirewallVpnService : VpnService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var tunnelJob: Job? = null
+    private var planObserverJob: Job? = null
     private var vpnInterface: ParcelFileDescriptor? = null
+    private var activeRoutingKey: Pair<com.example.engine.TunnelRoutingPlan, Boolean>? = null
     private val writeLock = Any()
 
     private lateinit var repository: FirewallRepository
@@ -87,10 +87,19 @@ class FirewallVpnService : VpnService() {
                 stopSelf()
                 return START_NOT_STICKY
             }
+            ACTION_RELOAD -> {
+                if (tunnelJob?.isActive == true || vpnInterface != null) {
+                    Log.i(TAG, "Reloading TUN routing plan after policy/app rule change")
+                    startForegroundWithNotification()
+                    restartTunnel()
+                }
+                return START_STICKY
+            }
             ACTION_START, null -> {
                 if (tunnelJob?.isActive != true) {
                     startForegroundWithNotification()
                     startTunnel()
+                    ensurePlanObserver()
                 }
                 return START_STICKY
             }
@@ -99,7 +108,6 @@ class FirewallVpnService : VpnService() {
     }
 
     override fun onRevoke() {
-        // Called by Android if the user revokes VPN consent or another VPN takes over.
         stopTunnel()
         stopSelf()
         super.onRevoke()
@@ -112,7 +120,12 @@ class FirewallVpnService : VpnService() {
     }
 
     private fun startForegroundWithNotification() {
-        val notification = buildNotification(allowed = 0L, blocked = 0L)
+        val st = VpnStateHolder.status.value
+        val notification = buildNotification(
+            allowed = st.sessionAllowed,
+            blocked = st.sessionBlocked,
+            modeSummary = st.routingSummary,
+        )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             ServiceCompat.startForeground(
                 this,
@@ -125,34 +138,101 @@ class FirewallVpnService : VpnService() {
         }
     }
 
-    private fun startTunnel() {
-        VpnStateHolder.setStarting()
-        tunnelJob = serviceScope.launch {
+    private fun ensurePlanObserver() {
+        if (planObserverJob?.isActive == true) return
+        planObserverJob = serviceScope.launch {
+            combine(repository.rules, repository.settings) { entities, currentSettings ->
+                val plan = TunnelRoutingPlanner.plan(
+                    selfPackage = packageName,
+                    rules = entities.map { it.toEngineRule() },
+                    defaultPolicy = currentSettings.defaultPolicy,
+                )
+                plan to currentSettings.ipv6CaptureEnabled
+            }
+                .distinctUntilChanged()
+                .collect { key ->
+                    val current = activeRoutingKey
+                    if (current != null && current != key && vpnInterface != null) {
+                        Log.i(TAG, "Routing plan changed -> reloading TUN: ${key.first.summary()}")
+                        restartTunnel(overridePlan = key.first, overrideIpv6 = key.second)
+                    }
+                }
+        }
+    }
+
+    private fun restartTunnel(
+        overridePlan: com.example.engine.TunnelRoutingPlan? = null,
+        overrideIpv6: Boolean? = null,
+    ) {
+        val previousJob = tunnelJob
+        val previousFd = vpnInterface
+        vpnInterface = null
+        previousJob?.cancel()
+        runCatching { previousFd?.close() }
+        startTunnel(overridePlan = overridePlan, overrideIpv6 = overrideIpv6)
+    }
+
+    private fun startTunnel(
+        overridePlan: com.example.engine.TunnelRoutingPlan? = null,
+        overrideIpv6: Boolean? = null,
+    ) {
+        if (VpnStateHolder.status.value.state != TunnelState.RUNNING) {
+            VpnStateHolder.setStarting()
+        }
+        val activeJob = serviceScope.launch {
+            var localPfd: ParcelFileDescriptor? = null
             try {
                 val settings = repository.settings.value
+                val ipv6Enabled = overrideIpv6 ?: settings.ipv6CaptureEnabled
+                val routingPlan = overridePlan ?: TunnelRoutingPlanner.plan(
+                    selfPackage = packageName,
+                    rules = repository.ruleEngine.snapshotRules(),
+                    defaultPolicy = settings.defaultPolicy,
+                )
+                activeRoutingKey = routingPlan to ipv6Enabled
+
                 val builder = Builder()
                     .setSession(getString(R.string.app_name))
                     .setMtu(TUN_MTU)
                     .addAddress(TUN_IPV4_ADDRESS, 32)
-                    .addRoute("0.0.0.0", 0)
                     .addDnsServer(TUN_DNS_SERVER)
                     .setBlocking(true)
 
-                // Capture IPv6 default route when enabled so IPv6 rules & logs are enforced.
-                if (settings.ipv6CaptureEnabled) {
-                    runCatching {
-                        builder.addAddress(TUN_IPV6_ADDRESS, 128)
-                        builder.addRoute("::", 0)
-                    }.onFailure { err ->
-                        Log.w(TAG, "IPv6 tunnel setup skipped: ${err.message}")
+                if (routingPlan.captureFullTraffic) {
+                    // Full sinkhole routing for the apps entering the TUN.
+                    builder.addRoute("0.0.0.0", 0)
+                    if (ipv6Enabled) {
+                        runCatching {
+                            builder.addAddress(TUN_IPV6_ADDRESS, 128)
+                            builder.addRoute("::", 0)
+                        }.onFailure { err ->
+                            Log.w(TAG, "IPv6 tunnel setup skipped: ${err.message}")
+                        }
                     }
+                } else {
+                    // Split-DNS mode: route ONLY our virtual DNS server so TCP/HTTPS/QUIC
+                    // stay on the native kernel stack and never get blackholed.
+                    builder.addRoute(TUN_DNS_SERVER, 32)
                 }
 
-                // Prevent our own forwarding sockets from looping back through the TUN.
-                runCatching {
-                    builder.addDisallowedApplication(packageName)
-                }.onFailure { err ->
-                    Log.w(TAG, "Could not exclude self from VPN: ${err.message}")
+                // Apply kernel-level per-app allowlist or blocklist routing.
+                // Note: Android forbids mixing addAllowedApplication and addDisallowedApplication.
+                if (routingPlan.allowedPackages.isNotEmpty()) {
+                    routingPlan.allowedPackages.forEach { pkg ->
+                        runCatching {
+                            builder.addAllowedApplication(pkg)
+                        }.onFailure { err ->
+                            Log.w(TAG, "Could not add blocked app $pkg to TUN: ${err.message}")
+                        }
+                    }
+                } else {
+                    routingPlan.disallowedPackages.forEach { pkg ->
+                        runCatching {
+                            builder.addDisallowedApplication(pkg)
+                        }.onFailure { err ->
+                            Log.w(TAG, "Could not exclude app $pkg from TUN: ${err.message}")
+                        }
+                    }
                 }
 
                 val pfd = builder.establish()
@@ -162,35 +242,52 @@ class FirewallVpnService : VpnService() {
                     return@launch
                 }
 
+                localPfd = pfd
                 vpnInterface = pfd
-                VpnStateHolder.setRunning()
-                Log.i(TAG, "Local firewall TUN established (IPv6=${settings.ipv6CaptureEnabled})")
+                val summary = routingPlan.summary()
+                VpnStateHolder.setRunning(routingMode = routingPlan.mode, routingSummary = summary)
+                updateNotification(
+                    allowed = VpnStateHolder.status.value.sessionAllowed,
+                    blocked = VpnStateHolder.status.value.sessionBlocked,
+                    modeSummary = summary,
+                )
+                Log.i(TAG, "TUN established: $summary (fullTraffic=${routingPlan.captureFullTraffic}, ipv6=${settings.ipv6CaptureEnabled})")
 
-                runPacketLoop(pfd)
+                runPacketLoop(pfd, routingPlan.mode)
             } catch (sec: SecurityException) {
                 Log.e(TAG, "VPN permission missing", sec)
                 VpnStateHolder.setError(sec.message ?: "VPN permission revoked")
                 stopSelf()
             } catch (io: IOException) {
                 Log.e(TAG, "Tunnel I/O error", io)
-                if (isActive) {
+                if (isActive && vpnInterface === localPfd) {
                     VpnStateHolder.setError(io.message ?: "TUN I/O error")
                 }
             } finally {
-                closeInterface()
-                if (VpnStateHolder.status.value.state == TunnelState.RUNNING ||
-                    VpnStateHolder.status.value.state == TunnelState.STARTING
+                if (localPfd != null && vpnInterface === localPfd) {
+                    vpnInterface = null
+                }
+                runCatching { localPfd?.close() }
+                if (isActive && tunnelJob?.isActive != true &&
+                    (VpnStateHolder.status.value.state == TunnelState.RUNNING ||
+                        VpnStateHolder.status.value.state == TunnelState.STARTING)
                 ) {
                     VpnStateHolder.setStopped()
                 }
             }
         }
+        tunnelJob = activeJob
     }
 
     private fun stopTunnel() {
+        planObserverJob?.cancel()
+        planObserverJob = null
+        activeRoutingKey = null
         tunnelJob?.cancel()
         tunnelJob = null
-        closeInterface()
+        val current = vpnInterface
+        vpnInterface = null
+        runCatching { current?.close() }
         VpnStateHolder.setStopped()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -200,22 +297,18 @@ class FirewallVpnService : VpnService() {
         }
     }
 
-    private fun closeInterface() {
-        val current = vpnInterface
-        vpnInterface = null
-        runCatching { current?.close() }
-    }
-
-    private fun runPacketLoop(pfd: ParcelFileDescriptor) {
+    private fun runPacketLoop(pfd: ParcelFileDescriptor, mode: TunnelRoutingMode) {
         val input = FileInputStream(pfd.fileDescriptor)
         val output = FileOutputStream(pfd.fileDescriptor)
         val buffer = ByteArray(MAX_PACKET_SIZE)
         var lastNotificationUpdateMs = 0L
+        val isSinkholeMode = mode == TunnelRoutingMode.BLOCK_DEFAULT_ALLOWLIST ||
+            mode == TunnelRoutingMode.ALLOW_DEFAULT_BLOCKLIST
 
-        while (serviceScope.isActive) {
+        while (serviceScope.isActive && vpnInterface === pfd) {
             val length = try {
                 input.read(buffer)
-            } catch (e: IOException) {
+            } catch (_: IOException) {
                 break
             }
             if (length <= 0) continue
@@ -236,12 +329,22 @@ class FirewallVpnService : VpnService() {
                 timestampMs = System.currentTimeMillis(),
             )
 
-            val decision = repository.evaluatePacket(context)
-            val isAllowed = decision.action == RuleAction.ALLOW
+            val evaluated = repository.evaluatePacket(context)
+            // Any packet routed into a per-app sinkhole TUN belongs to a blocked app
+            // (allowed apps are excluded at kernel level via addDisallowedApplication/addAllowedApplication).
+            val isAllowed = if (isSinkholeMode) false else evaluated.action == RuleAction.ALLOW
+            val decision = if (isSinkholeMode && evaluated.action == RuleAction.ALLOW) {
+                evaluated.copy(
+                    action = RuleAction.BLOCK,
+                    reason = "Blocked by per-app sinkhole policy (${mode.name})",
+                )
+            } else {
+                evaluated
+            }
+
             val isDns = dnsQuery != null
             val settings = repository.settings.value
 
-            // Log blocked decisions always; respect user preference for allowed traffic volume.
             if (!isAllowed || settings.logAllowedConnections) {
                 repository.logger.record(context, decision)
             }
@@ -255,13 +358,13 @@ class FirewallVpnService : VpnService() {
             when {
                 // DNS query interception (UDP port 53)
                 isDns && dnsQuery != null -> {
-                    if (!isAllowed && settings.dnsBlockingEnabled) {
-                        val refusedPayload = DnsPacketParser.buildBlockedDnsResponsePayload(
-                            queryBuffer = buffer,
-                            queryOffset = packet.payloadOffset,
-                            queryInfo = dnsQuery,
-                        )
-                        if (packet.version == 4) {
+                    if (!isAllowed) {
+                        if (packet.version == 4 && settings.dnsBlockingEnabled) {
+                            val refusedPayload = DnsPacketParser.buildBlockedDnsResponsePayload(
+                                queryBuffer = buffer,
+                                queryOffset = packet.payloadOffset,
+                                queryInfo = dnsQuery,
+                            )
                             DnsPacketParser.buildIpv4UdpPacket(
                                 srcIp = packet.dstIp,
                                 dstIp = packet.srcIp,
@@ -283,21 +386,15 @@ class FirewallVpnService : VpnService() {
                     }
                 }
 
-                // Non-DNS UDP datagrams (IPv4)
-                packet.protocol == FirewallProtocol.UDP && packet.version == 4 && isAllowed -> {
-                    val payloadCopy = buffer.copyOfRange(packet.payloadOffset, packet.totalLengthBytes)
-                    serviceScope.launch {
-                        forwardUdpDatagram(
-                            originalPacket = packet,
-                            payload = payloadCopy,
-                            output = output,
-                        )
+                // Blocked IPv4 TCP packet -> send immediate RST+ACK so blocked apps fail fast
+                // instead of stalling on SYN retransmissions.
+                !isAllowed && packet.protocol == FirewallProtocol.TCP && packet.version == 4 -> {
+                    DnsPacketParser.buildIpv4TcpResetPacket(packet)?.let { rst ->
+                        writePacket(output, rst)
                     }
                 }
 
-                // Blocked packets (TCP, ICMP, UDP, IPv6) are silently dropped in the tunnel.
-                // Allowed TCP streams require a userspace TCP/IP stack (e.g. lwIP/tun2socks);
-                // see Architecture & Limits documentation for details.
+                // All other blocked packets (UDP, ICMP, IPv6) are silently dropped in the sinkhole.
                 else -> Unit
             }
 
@@ -305,13 +402,13 @@ class FirewallVpnService : VpnService() {
             if (now - lastNotificationUpdateMs >= 1_500L) {
                 lastNotificationUpdateMs = now
                 val st = VpnStateHolder.status.value
-                updateNotification(st.sessionAllowed, st.sessionBlocked)
+                updateNotification(st.sessionAllowed, st.sessionBlocked, st.routingSummary)
             }
         }
     }
 
     /**
-     * Forwards an allowed DNS query through a `protect()`ed UDP socket to the upstream resolver,
+     * Forwards an allowed DNS query (in Split-DNS mode) through a `protect()`ed UDP socket,
      * caches returned A/AAAA records in [DnsDomainCache], and injects the reply into the TUN.
      */
     private fun forwardDnsQuery(
@@ -342,8 +439,6 @@ class FirewallVpnService : VpnService() {
             socket.receive(replyPacket)
 
             val responsePayload = replyBuf.copyOf(replyPacket.length)
-
-            // Populate IP -> domain cache so subsequent TCP/UDP connections inherit hostname attribution.
             val answers = DnsPacketParser.parseDnsResponseAnswers(responsePayload, 0, responsePayload.size)
             answers.forEach { ans ->
                 repository.domainCache.put(ans.ip, ans.domain, ans.ttlSeconds)
@@ -358,39 +453,6 @@ class FirewallVpnService : VpnService() {
             )?.let { tunReply -> writePacket(output, tunReply) }
         } catch (e: Exception) {
             Log.d(TAG, "DNS forward failed: ${e.message}")
-        } finally {
-            runCatching { socket?.close() }
-        }
-    }
-
-    /** Forwards a single allowed IPv4 UDP datagram via a `protect()`ed socket and relays one reply. */
-    private fun forwardUdpDatagram(
-        originalPacket: ParsedIpPacket,
-        payload: ByteArray,
-        output: FileOutputStream,
-    ) {
-        var socket: DatagramSocket? = null
-        try {
-            socket = DatagramSocket()
-            if (!protect(socket)) return
-            socket.soTimeout = 4_000
-            val remote = InetAddress.getByName(originalPacket.dstIp)
-            socket.send(DatagramPacket(payload, payload.size, remote, originalPacket.dstPort))
-
-            val replyBuf = ByteArray(1_500)
-            val replyPacket = DatagramPacket(replyBuf, replyBuf.size)
-            socket.receive(replyPacket)
-
-            val responsePayload = replyBuf.copyOf(replyPacket.length)
-            DnsPacketParser.buildIpv4UdpPacket(
-                srcIp = originalPacket.dstIp,
-                dstIp = originalPacket.srcIp,
-                srcPort = originalPacket.dstPort,
-                dstPort = originalPacket.srcPort,
-                payload = responsePayload,
-            )?.let { tunReply -> writePacket(output, tunReply) }
-        } catch (_: Exception) {
-            // Best-effort single-shot UDP relay timeout/unreachable.
         } finally {
             runCatching { socket?.close() }
         }
@@ -420,7 +482,7 @@ class FirewallVpnService : VpnService() {
         }
     }
 
-    private fun buildNotification(allowed: Long, blocked: Long): Notification {
+    private fun buildNotification(allowed: Long, blocked: Long, modeSummary: String?): Notification {
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -441,10 +503,16 @@ class FirewallVpnService : VpnService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+        val text = if (!modeSummary.isNullOrBlank()) {
+            "$modeSummary · $blocked blocked"
+        } else {
+            getString(R.string.vpn_notification_text, allowed, blocked)
+        }
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setContentTitle(getString(R.string.vpn_notification_title))
-            .setContentText(getString(R.string.vpn_notification_text, allowed, blocked))
+            .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openPending)
@@ -456,10 +524,10 @@ class FirewallVpnService : VpnService() {
             .build()
     }
 
-    private fun updateNotification(allowed: Long, blocked: Long) {
+    private fun updateNotification(allowed: Long, blocked: Long, modeSummary: String?) {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         runCatching {
-            manager.notify(NOTIFICATION_ID, buildNotification(allowed, blocked))
+            manager.notify(NOTIFICATION_ID, buildNotification(allowed, blocked, modeSummary))
         }
     }
 
@@ -477,10 +545,23 @@ class FirewallVpnService : VpnService() {
 
         const val ACTION_START = "com.example.vpn.ACTION_START"
         const val ACTION_STOP = "com.example.vpn.ACTION_STOP"
+        const val ACTION_RELOAD = "com.example.vpn.ACTION_RELOAD"
 
         fun start(context: Context) {
             val intent = Intent(context, FirewallVpnService::class.java).apply {
                 action = ACTION_START
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun reload(context: Context) {
+            if (VpnStateHolder.status.value.state != TunnelState.RUNNING) return
+            val intent = Intent(context, FirewallVpnService::class.java).apply {
+                action = ACTION_RELOAD
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)

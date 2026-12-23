@@ -48,6 +48,8 @@ class RuleEngine(
 
     fun currentDefaultPolicy(): DefaultPolicy = snapshotRef.get().defaultPolicy
 
+    fun snapshotRules(): List<FirewallRule> = snapshotRef.get().orderedEnabledRules
+
     /**
      * Evaluates [packet] against the active ruleset.
      * If `packet.domain` is absent and a [domainCache] is attached, resolves the destination IP

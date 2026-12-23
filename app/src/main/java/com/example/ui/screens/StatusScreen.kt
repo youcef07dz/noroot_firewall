@@ -504,6 +504,8 @@ private fun HeroVpnCard(
                         )
                         Text(
                             text = when {
+                                isRunning && !vpnStatus.routingSummary.isNullOrBlank() ->
+                                    "${vpnStatus.routingSummary}\nUptime ${vpnStatus.startedAtMs?.let { formatUptime(it, nowMs) } ?: "00:00"} · ${vpnStatus.cachedDomains} DNS hosts cached"
                                 isRunning && vpnStatus.startedAtMs != null ->
                                     "Uptime ${formatUptime(vpnStatus.startedAtMs, nowMs)} · ${vpnStatus.cachedDomains} DNS hosts cached"
                                 vpnStatus.lastError != null -> vpnStatus.lastError

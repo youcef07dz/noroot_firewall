@@ -313,8 +313,68 @@ object DnsPacketParser {
         // Copy payload
         System.arraycopy(payload, 0, packet, ipHeaderLen + 8, payload.size)
         // UDP checksum (IPv4 pseudo-header)
-        val udpChecksum = computeUdpIpv4Checksum(src.bytes, dst.bytes, packet, ipHeaderLen, udpLen)
+        val udpChecksum = computeTransportIpv4Checksum(
+            srcIp = src.bytes,
+            dstIp = dst.bytes,
+            protocol = PROTO_UDP,
+            packet = packet,
+            transportOffset = ipHeaderLen,
+            transportLength = udpLen,
+        )
         writeU16(packet, ipHeaderLen + 6, if (udpChecksum == 0) 0xFFFF else udpChecksum)
+        return packet
+    }
+
+    /**
+     * Builds an IPv4 TCP `RST+ACK` reply to reject a blocked outbound TCP packet immediately
+     * instead of letting the client stall for ~30s retrying `SYN`.
+     */
+    fun buildIpv4TcpResetPacket(request: ParsedIpPacket): ByteArray? {
+        if (request.version != 4 || request.protocolNumber != PROTO_TCP) return null
+        val tcpFlags = request.tcpFlags
+        // Never reply to an incoming RST packet (prevents RST storms).
+        if ((tcpFlags and 0x04) != 0) return null
+
+        val src = IpCidrMatcher.parseIp(request.dstIp)?.takeIf { it.isIpv4 } ?: return null
+        val dst = IpCidrMatcher.parseIp(request.srcIp)?.takeIf { it.isIpv4 } ?: return null
+        val ipHeaderLen = 20
+        val tcpHeaderLen = 20
+        val totalLen = ipHeaderLen + tcpHeaderLen
+        val packet = ByteArray(totalLen)
+
+        // IPv4 header
+        packet[0] = 0x45.toByte()
+        writeU16(packet, 2, totalLen)
+        packet[8] = 64.toByte()
+        packet[9] = PROTO_TCP.toByte()
+        System.arraycopy(src.bytes, 0, packet, 12, 4)
+        System.arraycopy(dst.bytes, 0, packet, 16, 4)
+        writeU16(packet, 10, computeInternetChecksum(packet, 0, ipHeaderLen))
+
+        // TCP header (swap src/dst ports, RST+ACK)
+        writeU16(packet, ipHeaderLen, request.dstPort)
+        writeU16(packet, ipHeaderLen + 2, request.srcPort)
+        val isSyn = (tcpFlags and 0x02) != 0
+        val isFin = (tcpFlags and 0x01) != 0
+        val ackIncrement = if (request.payloadLength > 0) request.payloadLength.toLong()
+        else if (isSyn || isFin) 1L else 0L
+        val hasAck = (tcpFlags and 0x10) != 0
+        val seqNum = if (hasAck) request.tcpAck else 0L
+        val ackNum = (request.tcpSeq + ackIncrement) and 0xFFFFFFFFL
+        writeU32(packet, ipHeaderLen + 4, seqNum)
+        writeU32(packet, ipHeaderLen + 8, ackNum)
+        packet[ipHeaderLen + 12] = 0x50.toByte() // Data offset = 5 (20 bytes)
+        packet[ipHeaderLen + 13] = 0x14.toByte() // RST (0x04) + ACK (0x10)
+        writeU16(packet, ipHeaderLen + 14, 0)    // Window size 0
+        val tcpChecksum = computeTransportIpv4Checksum(
+            srcIp = src.bytes,
+            dstIp = dst.bytes,
+            protocol = PROTO_TCP,
+            packet = packet,
+            transportOffset = ipHeaderLen,
+            transportLength = tcpHeaderLen,
+        )
+        writeU16(packet, ipHeaderLen + 16, tcpChecksum)
         return packet
     }
 
@@ -336,19 +396,20 @@ object DnsPacketParser {
         return sum.inv().toInt() and 0xFFFF
     }
 
-    private fun computeUdpIpv4Checksum(
+    private fun computeTransportIpv4Checksum(
         srcIp: ByteArray,
         dstIp: ByteArray,
+        protocol: Int,
         packet: ByteArray,
-        udpOffset: Int,
-        udpLength: Int,
+        transportOffset: Int,
+        transportLength: Int,
     ): Int {
-        val pseudo = ByteArray(12 + udpLength)
+        val pseudo = ByteArray(12 + transportLength)
         System.arraycopy(srcIp, 0, pseudo, 0, 4)
         System.arraycopy(dstIp, 0, pseudo, 4, 4)
-        pseudo[9] = PROTO_UDP.toByte()
-        writeU16(pseudo, 10, udpLength)
-        System.arraycopy(packet, udpOffset, pseudo, 12, udpLength)
+        pseudo[9] = protocol.toByte()
+        writeU16(pseudo, 10, transportLength)
+        System.arraycopy(packet, transportOffset, pseudo, 12, transportLength)
         return computeInternetChecksum(pseudo, 0, pseudo.size)
     }
 
@@ -403,5 +464,12 @@ object DnsPacketParser {
     private fun writeU16(buffer: ByteArray, offset: Int, value: Int) {
         buffer[offset] = ((value ushr 8) and 0xFF).toByte()
         buffer[offset + 1] = (value and 0xFF).toByte()
+    }
+
+    private fun writeU32(buffer: ByteArray, offset: Int, value: Long) {
+        buffer[offset] = ((value ushr 24) and 0xFF).toByte()
+        buffer[offset + 1] = ((value ushr 16) and 0xFF).toByte()
+        buffer[offset + 2] = ((value ushr 8) and 0xFF).toByte()
+        buffer[offset + 3] = (value and 0xFF).toByte()
     }
 }

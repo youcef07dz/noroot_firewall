@@ -82,4 +82,38 @@ class DnsPacketParserTest {
         assertEquals("93.184.216.34", answers[0].ip)
         assertEquals(120L, answers[0].ttlSeconds)
     }
+
+    @Test
+    fun `synthesizes IPv4 TCP RST-ACK for blocked SYN and ignores incoming RST`() {
+        val synPacket = ParsedIpPacket(
+            version = 4,
+            headerLengthBytes = 20,
+            totalLengthBytes = 40,
+            protocolNumber = 6,
+            srcIp = "10.88.0.1",
+            dstIp = "142.250.1.100",
+            srcPort = 51234,
+            dstPort = 443,
+            transportHeaderOffset = 20,
+            payloadOffset = 40,
+            payloadLength = 0,
+            tcpFlags = 0x02, // SYN
+            tcpSeq = 1000L,
+            tcpAck = 0L,
+        )
+        val rstBytes = DnsPacketParser.buildIpv4TcpResetPacket(synPacket)
+        assertNotNull(rstBytes)
+        val parsedRst = DnsPacketParser.parseIpPacket(rstBytes!!, rstBytes.size)
+        assertNotNull(parsedRst)
+        assertEquals("142.250.1.100", parsedRst!!.srcIp)
+        assertEquals("10.88.0.1", parsedRst.dstIp)
+        assertEquals(443, parsedRst.srcPort)
+        assertEquals(51234, parsedRst.dstPort)
+        assertEquals(0x14, parsedRst.tcpFlags) // RST + ACK
+        assertEquals(1001L, parsedRst.tcpAck)
+
+        // Must never reply with RST to another RST packet.
+        val incomingRst = synPacket.copy(tcpFlags = 0x04)
+        assertEquals(null, DnsPacketParser.buildIpv4TcpResetPacket(incomingRst))
+    }
 }

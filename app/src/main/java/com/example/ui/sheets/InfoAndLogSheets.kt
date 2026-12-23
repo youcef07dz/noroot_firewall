@@ -409,7 +409,7 @@ fun LimitsAndArchitectureSheet(onDismiss: () -> Unit) {
         "Encrypted DNS (DoH / DoT)" to "DNS-over-HTTPS (port 443) and DNS-over-TLS (port 853) encrypt hostnames so UDP/53 inspection cannot read those queries. App, IP, and CIDR rules still apply.",
         "IPv6 & Fragmentation" to "IPv6 default route capture (::/0) is supported when enabled. Common extension headers are skipped, while fragmented IPv6 DNS packets are not reassembled in pure Kotlin.",
         "API 26–28 App Attribution" to "Android 10+ (API 29+) provides ConnectivityManager.getConnectionOwnerUid(). On API 26–28 there is no non-root per-packet UID API, so packets log as Unknown unless isolated via per-app routing.",
-        "Userspace TCP Forwarding" to "Allowed DNS and IPv4 UDP packets are forwarded through protect()ed sockets. Full arbitrary bidirectional TCP relaying inside a TUN requires a userspace TCP/IP stack (such as lwIP or tun2socks); TCP decisions are evaluated and logged while blocked packets are dropped.",
+        "Kernel-Bypass Per-App Routing" to "To keep allowed apps (like YouTube) working with full TCP, HTTPS, QUIC/HTTP3, and IPv6 without a native lwIP/tun2socks binary, Block-by-Default mode uses addDisallowedApplication() so allowed apps bypass the TUN completely while blocked apps hit the sinkhole (receiving immediate DNS REFUSED and TCP RST+ACK). In Allow-by-Default mode, blocked apps enter the sinkhole via addAllowedApplication(); when zero apps are blocked, Split-DNS mode routes only 10.88.0.2/32 for domain filtering and logging.",
         "Local Log Rotation" to "Logs persist in Room and are pruned automatically by both max age (days) and max row count so storage never grows without bound.",
     )
 
