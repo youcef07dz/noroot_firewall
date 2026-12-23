@@ -1,0 +1,139 @@
+name: Release APK (arm64-v8a)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Git tag for the release (e.g. v1.0.0)"
+        required: true
+        type: string
+      release_name:
+        description: "Release title (defaults to NetShield <tag_name>)"
+        required: false
+        type: string
+        default: ""
+      release_notes:
+        description: "Optional extra release notes"
+        required: false
+        type: string
+        default: ""
+      prerelease:
+        description: "Mark release as pre-release"
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: "Create release as draft"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build arm64-v8a Release APK & Publish
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate signing secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          missing=""
+          [ -z "$KEYSTORE_BASE64" ] && missing="$missing KEYSTORE_BASE64"
+          [ -z "$STORE_PASSWORD" ] && missing="$missing STORE_PASSWORD"
+          [ -z "$KEY_PASSWORD" ] && missing="$missing KEY_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing required GitHub repository secrets:$missing"
+            echo "Add KEYSTORE_BASE64 (base64 of your upload keystore with alias 'upload'), STORE_PASSWORD, and KEY_PASSWORD under Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
+      - name: Decode release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          KEYSTORE_FILE="${RUNNER_TEMP}/release-upload.jks"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+          echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+
+      - name: Run unit and Robolectric tests
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
+
+      - name: Build arm64-v8a release APK
+        env:
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew :app:assembleRelease -PabiFilters=arm64-v8a --no-daemon
+
+      - name: Prepare release APK and SHA-256 checksum
+        env:
+          TAG_NAME: ${{ inputs.tag_name }}
+        run: |
+          mkdir -p release-assets
+          SOURCE_APK="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$SOURCE_APK" ]; then
+            echo "::error::Expected release APK not found at $SOURCE_APK"
+            ls -la app/build/outputs/apk/release || true
+            exit 1
+          fi
+          OUT_APK="release-assets/NetShield-${TAG_NAME}-arm64-v8a.apk"
+          cp "$SOURCE_APK" "$OUT_APK"
+          (cd release-assets && sha256sum "$(basename "$OUT_APK")" > "$(basename "$OUT_APK").sha256")
+          echo "APK_PATH=$OUT_APK" >> "$GITHUB_ENV"
+          echo "SHA_PATH=${OUT_APK}.sha256" >> "$GITHUB_ENV"
+          ls -lh release-assets
+
+      - name: Upload APK workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NetShield-${{ inputs.tag_name }}-arm64-v8a
+          path: |
+            ${{ env.APK_PATH }}
+            ${{ env.SHA_PATH }}
+          if-no-files-found: error
+
+      - name: Create GitHub Release and attach APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag_name }}
+          name: ${{ inputs.release_name != '' && inputs.release_name || format('NetShield {0}', inputs.tag_name) }}
+          body: ${{ inputs.release_notes }}
+          draft: ${{ inputs.draft }}
+          prerelease: ${{ inputs.prerelease }}
+          generate_release_notes: true
+          files: |
+            ${{ env.APK_PATH }}
+            ${{ env.SHA_PATH }}
+
+      - name: Remove temporary keystore
+        if: always()
+        run: |
+          if [ -n "${KEYSTORE_PATH:-}" ] && [ -f "$KEYSTORE_PATH" ]; then
+            rm -f "$KEYSTORE_PATH"
+          fi

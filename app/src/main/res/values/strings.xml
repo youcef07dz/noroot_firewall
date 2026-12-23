@@ -1,0 +1,36 @@
+<resources>
+    <string name="app_name">NetShield</string>
+    <string name="vpn_notification_channel_name">Firewall Tunnel Status</string>
+    <string name="vpn_notification_channel_desc">Shows whether the local NetShield firewall VPN tunnel is active and filtering traffic.</string>
+    <string name="vpn_notification_title">NetShield Firewall Active</string>
+    <string name="vpn_notification_text">Filtering traffic locally without root · %1$d allowed · %2$d blocked</string>
+    <string name="vpn_notification_action_stop">Stop</string>
+
+    <!-- Navigation -->
+    <string name="nav_status">Status</string>
+    <string name="nav_apps">Apps</string>
+    <string name="nav_rules">Rules</string>
+    <string name="nav_logs">Logs</string>
+
+    <!-- Common -->
+    <string name="action_allow">Allow</string>
+    <string name="action_block">Block</string>
+    <string name="action_save">Save</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_edit">Edit</string>
+    <string name="action_close">Close</string>
+    <string name="action_clear">Clear</string>
+    <string name="action_reset">Reset</string>
+    <string name="action_app_info">App Info</string>
+    <string name="action_test_rule">Test Rules</string>
+    <string name="action_settings">Settings</string>
+    <string name="action_limits">Limits &amp; Architecture</string>
+    <string name="action_add_rule">Add Rule</string>
+    <string name="action_rotate_now">Rotate Logs Now</string>
+
+    <!-- Errors & Messages -->
+    <string name="error_vpn_permission_denied">VPN consent was declined. NetShield needs local VPN permission to inspect and filter traffic without root.</string>
+    <string name="error_vpn_start_failed">Could not start the local VPN interface: %1$s</string>
+    <string name="error_open_app_info">Unable to open system App Info for %1$s</string>
+</resources>

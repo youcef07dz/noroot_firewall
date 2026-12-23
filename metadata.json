@@ -1,0 +1,6 @@
+{
+  "name": "NetShield",
+  "description": "Rootless Android firewall using a local VpnService to filter traffic per app, IP, CIDR range, and domain with Room-backed rule management and connection logs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
