@@ -1,0 +1,847 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NetShield — Rootless Android Firewall</title>
+  <meta name="description" content="Simple, rootless Android firewall powered by a local VpnService. Block or allow apps, domains, IPs, and CIDR ranges with private on-device logs." />
+  <meta name="theme-color" content="#090E14" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #090e14;
+      --surface: #101720;
+      --card: #151e29;
+      --card-high: #1c2736;
+      --border: #273446;
+      --border-soft: #1e2938;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --cyan: #22d3ee;
+      --cyan-dim: rgba(34, 211, 238, 0.14);
+      --emerald: #34d399;
+      --emerald-bg: rgba(52, 211, 153, 0.13);
+      --rose: #fb7185;
+      --rose-bg: rgba(251, 113, 133, 0.13);
+      --amber: #fbbf24;
+      --amber-bg: rgba(251, 191, 36, 0.12);
+      --radius: 18px;
+      --font-display: "Space Grotesk", system-ui, -apple-system, sans-serif;
+      --font-body: "Inter", system-ui, -apple-system, sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html {
+      scroll-behavior: smooth;
+    }
+
+    body {
+      background:
+        radial-gradient(900px 520px at 50% -120px, rgba(34, 211, 238, 0.16), transparent 65%),
+        radial-gradient(600px 380px at 88% 18%, rgba(52, 211, 153, 0.08), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      font-family: var(--font-body);
+      line-height: 1.6;
+      min-height: 100vh;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .container {
+      width: min(1100px, calc(100% - 32px));
+      margin: 0 auto;
+    }
+
+    /* Header */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(9, 14, 20, 0.78);
+      backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border-soft);
+    }
+
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 68px;
+      gap: 16px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      text-decoration: none;
+      color: var(--text);
+      font-family: var(--font-display);
+      font-size: 1.2rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .brand-icon {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      background: #071726;
+      border: 1px solid rgba(34, 211, 238, 0.35);
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+    }
+
+    .nav-links a {
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 0.92rem;
+      font-weight: 500;
+      transition: color 0.15s ease;
+    }
+
+    .nav-links a:hover {
+      color: var(--text);
+    }
+
+    .nav-cta {
+      color: #002027 !important;
+      background: var(--cyan);
+      padding: 8px 16px;
+      border-radius: 10px;
+      font-weight: 600 !important;
+    }
+
+    .nav-cta:hover {
+      filter: brightness(1.08);
+    }
+
+    /* Hero */
+    .hero {
+      padding: 64px 0 56px;
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      gap: 48px;
+      align-items: center;
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--cyan-dim);
+      border: 1px solid rgba(34, 211, 238, 0.3);
+      color: var(--cyan);
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      font-weight: 500;
+      margin-bottom: 18px;
+    }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--cyan);
+      box-shadow: 0 0 10px var(--cyan);
+    }
+
+    h1 {
+      font-family: var(--font-display);
+      font-size: clamp(2.4rem, 5vw, 3.6rem);
+      line-height: 1.06;
+      letter-spacing: -0.03em;
+      margin-bottom: 18px;
+    }
+
+    .gradient-text {
+      background: linear-gradient(120deg, #22d3ee 0%, #34d399 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+
+    .lead {
+      color: var(--muted);
+      font-size: 1.08rem;
+      max-width: 520px;
+      margin-bottom: 28px;
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 9px;
+      min-height: 50px;
+      padding: 0 22px;
+      border-radius: 13px;
+      font-size: 0.96rem;
+      font-weight: 600;
+      text-decoration: none;
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: transform 0.14s ease, filter 0.14s ease, border-color 0.14s ease;
+    }
+
+    .btn:active {
+      transform: translateY(1px);
+    }
+
+    .btn-primary {
+      background: var(--cyan);
+      color: #002027;
+      box-shadow: 0 10px 30px rgba(34, 211, 238, 0.22);
+    }
+
+    .btn-primary:hover {
+      filter: brightness(1.07);
+    }
+
+    .btn-secondary {
+      background: var(--card);
+      color: var(--text);
+      border-color: var(--border);
+    }
+
+    .btn-secondary:hover {
+      border-color: rgba(34, 211, 238, 0.45);
+    }
+
+    .release-meta {
+      margin-top: 16px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px 18px;
+      color: var(--muted);
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+    }
+
+    .release-meta span strong {
+      color: var(--text);
+      font-weight: 600;
+    }
+
+    .copy-sha {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      padding: 4px 10px;
+      border-radius: 8px;
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      cursor: pointer;
+      transition: color 0.15s ease, border-color 0.15s ease;
+    }
+
+    .copy-sha:hover {
+      color: var(--text);
+      border-color: var(--cyan);
+    }
+
+    /* Phone Mockup */
+    .phone-wrap {
+      display: flex;
+      justify-content: center;
+    }
+
+    .phone {
+      width: 310px;
+      border-radius: 36px;
+      padding: 14px;
+      background: linear-gradient(160deg, #253449, #101720 45%);
+      box-shadow: 0 28px 80px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.06);
+    }
+
+    .screen {
+      border-radius: 26px;
+      background: var(--bg);
+      padding: 18px 14px;
+      border: 1px solid var(--border-soft);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .mock-hero {
+      border-radius: 18px;
+      padding: 14px;
+      background: linear-gradient(145deg, rgba(34, 211, 238, 0.2), var(--card));
+      border: 1px solid rgba(34, 211, 238, 0.38);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .mock-status {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 600;
+      color: var(--cyan);
+      letter-spacing: 0.05em;
+    }
+
+    .mock-hero h3 {
+      font-family: var(--font-display);
+      font-size: 1.15rem;
+    }
+
+    .mock-hero p {
+      font-size: 0.72rem;
+      color: var(--muted);
+      line-height: 1.4;
+    }
+
+    .mock-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    .mock-stat {
+      background: var(--card);
+      border: 1px solid var(--border-soft);
+      border-radius: 12px;
+      padding: 10px;
+    }
+
+    .mock-stat .lbl {
+      font-size: 0.66rem;
+      color: var(--muted);
+    }
+
+    .mock-stat .val {
+      font-family: var(--font-mono);
+      font-size: 1.1rem;
+      font-weight: 600;
+      margin-top: 2px;
+    }
+
+    .mock-log {
+      background: var(--card);
+      border: 1px solid var(--border-soft);
+      border-radius: 12px;
+      padding: 9px 10px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .mock-log-info {
+      min-width: 0;
+    }
+
+    .mock-log-app {
+      font-size: 0.74rem;
+      font-weight: 600;
+    }
+
+    .mock-log-dest {
+      font-family: var(--font-mono);
+      font-size: 0.62rem;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .pill {
+      font-family: var(--font-mono);
+      font-size: 0.62rem;
+      font-weight: 600;
+      padding: 3px 7px;
+      border-radius: 6px;
+      flex-shrink: 0;
+    }
+
+    .pill-allow {
+      color: var(--emerald);
+      background: var(--emerald-bg);
+      border: 1px solid rgba(52, 211, 153, 0.28);
+    }
+
+    .pill-block {
+      color: var(--rose);
+      background: var(--rose-bg);
+      border: 1px solid rgba(251, 113, 133, 0.28);
+    }
+
+    /* Sections */
+    section {
+      padding: 44px 0;
+    }
+
+    .section-head {
+      margin-bottom: 24px;
+    }
+
+    .section-head h2 {
+      font-family: var(--font-display);
+      font-size: 1.75rem;
+      letter-spacing: -0.02em;
+      margin-bottom: 6px;
+    }
+
+    .section-head p {
+      color: var(--muted);
+      font-size: 0.98rem;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 16px;
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .icon-box {
+      width: 40px;
+      height: 40px;
+      border-radius: 12px;
+      background: var(--cyan-dim);
+      color: var(--cyan);
+      display: grid;
+      place-items: center;
+    }
+
+    .card h3 {
+      font-family: var(--font-display);
+      font-size: 1.08rem;
+    }
+
+    .card p {
+      color: var(--muted);
+      font-size: 0.92rem;
+    }
+
+    /* Steps */
+    .step-num {
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      color: var(--cyan);
+      font-weight: 600;
+    }
+
+    /* Limits banner */
+    .limits {
+      background: var(--card);
+      border: 1px solid rgba(251, 191, 36, 0.28);
+      border-radius: var(--radius);
+      padding: 24px;
+    }
+
+    .limits h3 {
+      font-family: var(--font-display);
+      font-size: 1.15rem;
+      color: var(--amber);
+      margin-bottom: 12px;
+    }
+
+    .limits ul {
+      list-style: none;
+      display: grid;
+      gap: 10px;
+    }
+
+    .limits li {
+      color: var(--muted);
+      font-size: 0.92rem;
+      padding-left: 18px;
+      position: relative;
+    }
+
+    .limits li::before {
+      content: "•";
+      position: absolute;
+      left: 0;
+      color: var(--amber);
+      font-weight: 700;
+    }
+
+    .limits li strong {
+      color: var(--text);
+    }
+
+    /* Footer */
+    footer {
+      border-top: 1px solid var(--border-soft);
+      padding: 28px 0 42px;
+      color: var(--muted);
+      font-size: 0.88rem;
+    }
+
+    .footer-inner {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .footer-links {
+      display: flex;
+      gap: 18px;
+    }
+
+    .footer-links a {
+      color: var(--muted);
+      text-decoration: none;
+    }
+
+    .footer-links a:hover {
+      color: var(--cyan);
+    }
+
+    @media (max-width: 860px) {
+      .hero {
+        grid-template-columns: 1fr;
+        padding-top: 38px;
+        gap: 36px;
+      }
+
+      .grid-3 {
+        grid-template-columns: 1fr;
+      }
+
+      .nav-links a:not(.nav-cta) {
+        display: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="container nav">
+      <a class="brand" href="#top">
+        <span class="brand-icon" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <path d="M12 2L4 5.5v6c0 5.1 3.4 9.7 8 11 4.6-1.3 8-5.9 8-11v-6L12 2z" stroke="#22D3EE" stroke-width="2" />
+            <path d="M8 12l4-3.5L16 12M8.5 15.8l3.5-3 3.5 3" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </span>
+        NetShield
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#features">Features</a>
+        <a href="#install">Install</a>
+        <a href="#limits">Good to know</a>
+        <a class="nav-cta" id="navDownloadBtn" href="#download">Download APK</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top" class="container">
+    <section class="hero">
+      <div>
+        <div class="eyebrow">
+          <span class="dot" aria-hidden="true"></span>
+          <span>No root · Local VpnService · Open source</span>
+        </div>
+        <h1>Take control of every app’s <span class="gradient-text">network access.</span></h1>
+        <p class="lead">
+          NetShield is a lightweight Android firewall that blocks or allows apps, domains, IPs, and CIDR ranges using Android’s local VPN API—no root required, no cloud tracking, and all logs stay on your device.
+        </p>
+
+        <div class="actions" id="download">
+          <a class="btn btn-primary" id="downloadBtn" href="https://github.com/releases" target="_blank" rel="noopener">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M12 3v12m0 0l-4.5-4.5M12 15l4.5-4.5M4 19h16" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span id="downloadLabel">Download APK (arm64-v8a)</span>
+          </a>
+          <a class="btn btn-secondary" id="releasesBtn" href="#install">
+            All Releases
+          </a>
+        </div>
+
+        <div class="release-meta" id="releaseMeta">
+          <span>Arch: <strong>arm64-v8a</strong></span>
+          <span>Min Android: <strong>8.0+ (API 26+)</strong></span>
+          <span id="versionTag">Version: <strong>Latest</strong></span>
+          <span id="apkSize" hidden></span>
+          <button class="copy-sha" id="copyShaBtn" type="button" hidden>Copy SHA-256</button>
+        </div>
+      </div>
+
+      <div class="phone-wrap" aria-hidden="true">
+        <div class="phone">
+          <div class="screen">
+            <div class="mock-hero">
+              <div class="mock-status">
+                <span class="dot"></span>
+                <span>TUNNEL ACTIVE</span>
+              </div>
+              <h3>Firewall Protecting</h3>
+              <p>Allowlist · 1 allowed app bypasses TUN (native TCP / QUIC)</p>
+            </div>
+
+            <div class="mock-grid">
+              <div class="mock-stat">
+                <div class="lbl">Blocked</div>
+                <div class="val" style="color: var(--rose);">148</div>
+              </div>
+              <div class="mock-stat">
+                <div class="lbl">Active Rules</div>
+                <div class="val" style="color: var(--cyan);">12</div>
+              </div>
+            </div>
+
+            <div class="mock-log">
+              <div class="mock-log-info">
+                <div class="mock-log-app">YouTube</div>
+                <div class="mock-log-dest">Bypassed · Native internet</div>
+              </div>
+              <span class="pill pill-allow">ALLOW</span>
+            </div>
+
+            <div class="mock-log">
+              <div class="mock-log-info">
+                <div class="mock-log-app">Tracker Service</div>
+                <div class="mock-log-dest">ads.doubleclick.net · DNS:53</div>
+              </div>
+              <span class="pill pill-block">BLOCK</span>
+            </div>
+
+            <div class="mock-log">
+              <div class="mock-log-info">
+                <div class="mock-log-app">Background App</div>
+                <div class="mock-log-dest">142.250.1.100:443 · TCP RST</div>
+              </div>
+              <span class="pill pill-block">BLOCK</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="features">
+      <div class="section-head">
+        <h2>Simple, fast, and private</h2>
+        <p>Everything you need in a rootless Android firewall—nothing bloated.</p>
+      </div>
+
+      <div class="grid-3">
+        <article class="card">
+          <div class="icon-box" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <rect x="4" y="4" width="6" height="6" rx="1.5" stroke="currentColor" stroke-width="2" />
+              <rect x="14" y="4" width="6" height="6" rx="1.5" stroke="currentColor" stroke-width="2" />
+              <rect x="4" y="14" width="6" height="6" rx="1.5" stroke="currentColor" stroke-width="2" />
+              <rect x="14" y="14" width="6" height="6" rx="1.5" stroke="currentColor" stroke-width="2" />
+            </svg>
+          </div>
+          <h3>Per-App Control</h3>
+          <p>Choose Allow-by-default or Block-by-default and toggle internet access per app. Allowed apps bypass the tunnel so video, calls, and QUIC keep full speed.</p>
+        </article>
+
+        <article class="card">
+          <div class="icon-box" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <path d="M4 7h16M4 12h10M4 17h7" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+              <circle cx="17.5" cy="15.5" r="3" stroke="currentColor" stroke-width="2" />
+            </svg>
+          </div>
+          <h3>IP, CIDR & Domain Rules</h3>
+          <p>Create, edit, enable, disable, reorder, and delete rules for exact IPs, IPv4/IPv6 CIDR subnets, and domains (including wildcard subdomains).</p>
+        </article>
+
+        <article class="card">
+          <div class="icon-box" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <path d="M12 8v4l2.5 2.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+              <circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="2" />
+            </svg>
+          </div>
+          <h3>Local Connection Logs</h3>
+          <p>Search and filter decisions by app, action, domain, IP, and time range. Stored locally in Room with automatic age and size rotation.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="install">
+      <div class="section-head">
+        <h2>Install in 3 steps</h2>
+        <p>Takes less than a minute on any modern 64-bit ARM Android phone.</p>
+      </div>
+
+      <div class="grid-3">
+        <article class="card">
+          <span class="step-num">STEP 01</span>
+          <h3>Download the APK</h3>
+          <p>Tap <strong>Download APK (arm64-v8a)</strong> above to get the latest release directly from GitHub Releases.</p>
+        </article>
+
+        <article class="card">
+          <span class="step-num">STEP 02</span>
+          <h3>Install on Android</h3>
+          <p>Open the downloaded <code>.apk</code> file and allow installs from your browser or file manager if prompted.</p>
+        </article>
+
+        <article class="card">
+          <span class="step-num">STEP 03</span>
+          <h3>Turn On Protection</h3>
+          <p>Open NetShield, tap <strong>Start Local Firewall</strong>, and accept Android’s one-time VPN permission prompt.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="limits">
+      <div class="limits">
+        <h3>Good to know (no-root limits)</h3>
+        <ul>
+          <li><strong>One VPN at a time:</strong> Android allows only one active <code>VpnService</code>, so starting another VPN pauses NetShield.</li>
+          <li><strong>Fast allowed apps:</strong> In allowlist/blocklist mode, allowed apps bypass the local TUN so HTTPS, streaming, and QUIC work at full speed (only blocked traffic appears in TUN logs).</li>
+          <li><strong>Encrypted DNS (DoH/DoT):</strong> DNS-over-HTTPS/TLS hides domain names from UDP/53 inspection, though per-app, IP, and CIDR rules still apply.</li>
+          <li><strong>100% local:</strong> NetShield has no ads, no analytics, and sends zero data to external servers.</li>
+        </ul>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <span>NetShield — Rootless Android Firewall (arm64-v8a)</span>
+      <div class="footer-links">
+        <a id="footerReleases" href="#download">Releases</a>
+        <a id="footerSource" href="#top">Source Code</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    // Optional: set "owner/repo" manually if you host this page outside GitHub Pages.
+    const MANUAL_REPO = "";
+
+    function detectRepo() {
+      if (MANUAL_REPO) return MANUAL_REPO;
+      const host = window.location.hostname;
+      if (host.endsWith(".github.io")) {
+        const owner = host.replace(".github.io", "");
+        const parts = window.location.pathname.split("/").filter(Boolean);
+        if (owner && parts.length > 0) {
+          return `${owner}/${parts[0]}`;
+        }
+      }
+      return "";
+    }
+
+    function formatBytes(bytes) {
+      if (!bytes) return "";
+      const mb = bytes / (1024 * 1024);
+      return `${mb.toFixed(1)} MB`;
+    }
+
+    async function hydrateLatestRelease() {
+      const repo = detectRepo();
+      const downloadBtn = document.getElementById("downloadBtn");
+      const navDownloadBtn = document.getElementById("navDownloadBtn");
+      const releasesBtn = document.getElementById("releasesBtn");
+      const footerReleases = document.getElementById("footerReleases");
+      const footerSource = document.getElementById("footerSource");
+      const downloadLabel = document.getElementById("downloadLabel");
+      const versionTag = document.getElementById("versionTag");
+      const apkSize = document.getElementById("apkSize");
+      const copyShaBtn = document.getElementById("copyShaBtn");
+
+      if (!repo) {
+        downloadBtn.href = "https://github.com/search?q=noroot_firewall&type=repositories";
+        releasesBtn.href = "#install";
+        return;
+      }
+
+      const repoUrl = `https://github.com/${repo}`;
+      const releasesUrl = `${repoUrl}/releases`;
+      releasesBtn.href = releasesUrl;
+      footerReleases.href = releasesUrl;
+      footerSource.href = repoUrl;
+      downloadBtn.href = `${releasesUrl}/latest`;
+      navDownloadBtn.href = `${releasesUrl}/latest`;
+
+      try {
+        const res = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+          headers: { Accept: "application/vnd.github+json" },
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        const assets = Array.isArray(data.assets) ? data.assets : [];
+        const apkAsset = assets.find((a) => /arm64-v8a\.apk$/i.test(a.name)) || assets.find((a) => /\.apk$/i.test(a.name));
+        const shaAsset = assets.find((a) => /\.sha256$/i.test(a.name));
+
+        if (data.tag_name) {
+          versionTag.innerHTML = `Version: <strong>${data.tag_name}</strong>`;
+        }
+        if (apkAsset && apkAsset.browser_download_url) {
+          downloadBtn.href = apkAsset.browser_download_url;
+          navDownloadBtn.href = apkAsset.browser_download_url;
+          downloadLabel.textContent = `Download ${data.tag_name || "Latest"} APK`;
+          if (apkAsset.size) {
+            apkSize.hidden = false;
+            apkSize.innerHTML = `Size: <strong>${formatBytes(apkAsset.size)}</strong>`;
+          }
+        }
+        if (shaAsset && shaAsset.browser_download_url) {
+          try {
+            const shaRes = await fetch(shaAsset.browser_download_url);
+            if (shaRes.ok) {
+              const shaText = (await shaRes.text()).trim().split(/\s+/)[0];
+              if (shaText) {
+                copyShaBtn.hidden = false;
+                copyShaBtn.addEventListener("click", async () => {
+                  await navigator.clipboard.writeText(shaText);
+                  copyShaBtn.textContent = "Copied!";
+                  setTimeout(() => (copyShaBtn.textContent = "Copy SHA-256"), 1800);
+                });
+              }
+            }
+          } catch (_) {
+            // Optional checksum helper; ignore CORS errors.
+          }
+        }
+      } catch (_) {
+        // Fallback already points to /releases/latest.
+      }
+    }
+
+    hydrateLatestRelease();
+  </script>
+</body>
+</html>
